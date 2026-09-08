@@ -1,0 +1,384 @@
+'use strict';
+
+const path = require('node:path');
+const {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  nativeTheme,
+  session,
+  shell,
+  systemPreferences,
+} = require('electron');
+
+const { APP_URL, isInAppUrl } = require('./lib/urls');
+const { restoreWindowState, trackWindowState } = require('./lib/window-state');
+const { buildMenu } = require('./lib/menu');
+const {
+  beginAuth,
+  consumeAuthNonce,
+  parseAuthDeepLink,
+  findDeepLinkArg,
+} = require('./lib/desktop-auth');
+
+const isMac = process.platform === 'darwin';
+
+/** The scheme the browser hands a finished sign-in back on. */
+const PROTOCOL = 'capito';
+
+/** Matches the themeColor pair the site declares, so first paint never flashes. */
+const BACKGROUND = { light: '#fafafa', dark: '#1a1a1a' };
+
+/** Permissions the app legitimately asks for. Recording needs the first one. */
+const ALLOWED_PERMISSIONS = new Set([
+  'media',
+  'notifications',
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'fullscreen',
+]);
+
+let mainWindow = null;
+/** Set once the close guard is satisfied, so close() is not blocked a second time. */
+let closeConfirmed = false;
+
+/* ------------------------------------------------------------------ */
+/* Session policy                                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Google refuses OAuth from anything whose user agent looks like an embedded
+ * browser, and Electron's default advertises itself twice over ("Capito/1.0.0
+ * ... Electron/44.0.0"). Dropping those two tokens leaves an ordinary Chrome
+ * UA, which is also what the site's own feature detection expects.
+ */
+function useBrowserLikeUserAgent() {
+  app.userAgentFallback = app.userAgentFallback
+    .replace(/\s?(Electron|Capito|capito-desktop)\/[^\s]+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function applyPermissionPolicy(ses) {
+  ses.setPermissionRequestHandler((contents, permission, callback, details) => {
+    const origin = (details && details.requestingUrl) || contents.getURL();
+    if (!isInAppUrl(origin) || !ALLOWED_PERMISSIONS.has(permission)) return callback(false);
+    // Capito records audio only; a camera request would not be the app asking.
+    if (permission === 'media' && details && (details.mediaTypes || []).includes('video')) {
+      return callback(false);
+    }
+    return callback(true);
+  });
+
+  // Synchronous checks (navigator.permissions.query, and the device
+  // enumeration the recorder does before it offers to start) come through here.
+  ses.setPermissionCheckHandler((_contents, permission, requestingOrigin) => (
+    ALLOWED_PERMISSIONS.has(permission) && isInAppUrl(requestingOrigin)
+  ));
+
+  // Microphones come through getUserMedia, not WebUSB/HID/Serial; nothing the
+  // app does needs a raw device, so none is ever granted.
+  ses.setDevicePermissionHandler(() => false);
+}
+
+/* ------------------------------------------------------------------ */
+/* Navigation policy                                                   */
+/* ------------------------------------------------------------------ */
+
+function openExternally(url) {
+  if (/^https?:/i.test(url) || /^mailto:/i.test(url)) shell.openExternal(url);
+}
+
+function applyNavigationPolicy(contents) {
+  contents.on('will-navigate', (event, url) => {
+    if (isInAppUrl(url) || url.startsWith('file://')) return;
+    event.preventDefault();
+    openExternally(url);
+  });
+
+  contents.setWindowOpenHandler(({ url, disposition }) => {
+    // A real popup (window.open with features) is how OAuth consent and the
+    // 3-D Secure step of a card payment hand off, so those get a window here.
+    // A target=_blank link is just a link, and belongs in the real browser.
+    if (disposition === 'new-window' || isInAppUrl(url)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 520,
+          height: 720,
+          autoHideMenuBar: true,
+          backgroundColor: nativeTheme.shouldUseDarkColors ? BACKGROUND.dark : BACKGROUND.light,
+          webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+        },
+      };
+    }
+    openExternally(url);
+    return { action: 'deny' };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* The window                                                          */
+/* ------------------------------------------------------------------ */
+
+function showErrorPage(win, { code, description, url }) {
+  const params = new URLSearchParams({
+    code: String(code == null ? '' : code),
+    description: description || '',
+    url: url || APP_URL,
+  });
+  win.webContents.loadFile(path.join(__dirname, 'renderer', 'error.html'), {
+    search: `?${params.toString()}`,
+  });
+}
+
+function createWindow() {
+  const { bounds, maximized } = restoreWindowState();
+
+  mainWindow = new BrowserWindow({
+    ...bounds,
+    minWidth: 480,
+    minHeight: 520,
+    show: false,
+    title: 'Capito',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? BACKGROUND.dark : BACKGROUND.light,
+    autoHideMenuBar: !isMac,
+    icon: process.platform === 'linux' ? path.join(__dirname, 'build', 'icon.png') : undefined,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: true,
+    },
+  });
+
+  if (maximized) mainWindow.maximize();
+  trackWindowState(mainWindow);
+  applyNavigationPolicy(mainWindow.webContents);
+
+  mainWindow.once('ready-to-show', () => mainWindow.show());
+
+  // The site sets its own <title> per route; keep the OS window on the product.
+  mainWindow.on('page-title-updated', (event) => event.preventDefault());
+
+  mainWindow.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+    // -3 is ERR_ABORTED, which every cancelled in-page navigation reports.
+    if (!isMainFrame || code === -3) return;
+    showErrorPage(mainWindow, { code, description, url });
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, { reason }) => {
+    if (reason === 'clean-exit') return;
+    showErrorPage(mainWindow, {
+      code: 'crash',
+      description: `The page stopped responding (${reason}).`,
+    });
+  });
+
+  mainWindow.on('close', handleClose);
+  mainWindow.on('closed', () => { mainWindow = null; });
+
+  mainWindow.loadURL(APP_URL);
+}
+
+/**
+ * The site already guards a recording or upload in flight with a beforeunload
+ * handler, but Electron cancels such an unload silently — the window would just
+ * refuse to close, with nothing on screen to say why. So ask the page the same
+ * question ourselves and turn its answer into a dialog the user can act on.
+ */
+async function isWorkInFlight(win) {
+  try {
+    return await win.webContents.executeJavaScript(`(() => {
+      const event = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    })()`, true);
+  } catch {
+    return false;
+  }
+}
+
+function handleClose(event) {
+  if (closeConfirmed || !mainWindow) return;
+  event.preventDefault();
+
+  const win = mainWindow;
+  isWorkInFlight(win).then((busy) => {
+    if (win.isDestroyed()) return;
+    if (busy) {
+      const choice = dialog.showMessageBoxSync(win, {
+        type: 'warning',
+        title: 'Recording in progress',
+        message: 'A recording or upload is still running.',
+        detail: 'Closing now discards the audio that has not been uploaded yet.',
+        buttons: ['Keep Recording', 'Close Anyway'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (choice !== 1) return;
+    }
+    closeConfirmed = true;
+    win.close();
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Sign-in handoff                                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Claims `capito://`. In a packaged app that is a one-liner; running from
+ * source, Windows needs the whole command line spelled out, because the thing
+ * to launch is `electron.exe <project>` rather than the app itself.
+ */
+function registerProtocolClient() {
+  if (process.defaultApp) {
+    if (process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient(PROTOCOL, process.execPath, [path.resolve(process.argv[1])]);
+    }
+    return;
+  }
+  app.setAsDefaultProtocolClient(PROTOCOL);
+}
+
+function focusMainWindow() {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+/**
+ * The browser has finished with Google and bounced the result back to us.
+ * Loading /auth/oauth here rather than exchanging the code ourselves is the
+ * whole point: the request carries this session's PKCE verifier cookie, which
+ * is the only place the exchange can succeed.
+ */
+function handleAuthDeepLink(rawUrl) {
+  const link = parseAuthDeepLink(rawUrl);
+  if (!link) return;
+
+  const verdict = consumeAuthNonce(link.nonce);
+
+  if (verdict === 'mismatch') {
+    console.warn('Ignoring a capito:// link that names a different sign-in.');
+    return;
+  }
+
+  // Nothing was in flight: the app restarted, or the attempt timed out. The
+  // code is unusable now (its verifier went with the old session), so the
+  // useful thing is a login page rather than a window still saying "finish in
+  // your browser". Done without stealing focus, since an unsolicited link
+  // should never be able to yank the window forward.
+  if (verdict === 'stale') {
+    console.warn('A capito:// link arrived with no sign-in in flight; showing the login page.');
+    const current = mainWindow ? mainWindow.webContents.getURL() : '';
+    if (mainWindow && current.startsWith(`${APP_URL}/auth`)) {
+      mainWindow.loadURL(`${APP_URL}/auth/login`);
+    }
+    return;
+  }
+
+  focusMainWindow();
+  if (!mainWindow) return;
+
+  if (link.error || !link.code) {
+    const reason = link.error || 'No authorization code came back from Google.';
+    mainWindow.loadURL(`${APP_URL}/auth/error?error=${encodeURIComponent(reason)}`);
+    return;
+  }
+
+  const params = new URLSearchParams({ code: link.code, next: link.next });
+  mainWindow.loadURL(`${APP_URL}/auth/oauth?${params.toString()}`);
+}
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                           */
+/* ------------------------------------------------------------------ */
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  // Windows and Linux deliver a capito:// link by launching the app again;
+  // the single-instance lock turns that into this event on the running copy.
+  app.on('second-instance', (_event, argv) => {
+    focusMainWindow();
+    const link = findDeepLinkArg(argv);
+    if (link) handleAuthDeepLink(link);
+  });
+
+  // macOS delivers it as an event instead, and can do so before the app is ready.
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    if (app.isReady()) handleAuthDeepLink(url);
+    else app.whenReady().then(() => handleAuthDeepLink(url));
+  });
+
+  app.whenReady().then(async () => {
+    useBrowserLikeUserAgent();
+    registerProtocolClient();
+    applyPermissionPolicy(session.defaultSession);
+
+    // macOS gates the microphone at the OS level; asking here means the first
+    // recording does not fail on a permission the app never requested.
+    if (isMac) {
+      try {
+        await systemPreferences.askForMediaAccess('microphone');
+      } catch {
+        // Denied is a valid answer; the page surfaces it when recording starts.
+      }
+    }
+
+    buildMenu({
+      getWindow: () => mainWindow,
+      goHome: (win) => win.loadURL(APP_URL),
+    });
+
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (!isMac) app.quit();
+  });
+
+  ipcMain.on('capito:retry', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win) win.loadURL(APP_URL);
+  });
+
+  ipcMain.on('capito:open-app-in-browser', () => shell.openExternal(APP_URL));
+
+  ipcMain.handle('capito:begin-auth', () => beginAuth());
+
+  // The page asks for exactly one thing here: Google's consent URL. Anything
+  // else it wants opened goes through the link handling above, which is why
+  // this is an allowlist and not a pass-through to shell.openExternal.
+  ipcMain.handle('capito:open-external', async (_event, url) => {
+    if (typeof url !== 'string' || !url.startsWith('https://') || !isInAppUrl(url)) {
+      console.warn(`Refused to open ${String(url).slice(0, 120)} externally.`);
+      return false;
+    }
+    await shell.openExternal(url);
+    return true;
+  });
+
+  ipcMain.handle('capito:app-info', () => ({
+    version: app.getVersion(),
+    platform: process.platform,
+    appUrl: APP_URL,
+  }));
+
+  // Refuse a bad certificate rather than prompting: the app talks to a handful
+  // of origins and none of them should ever present one.
+  app.on('certificate-error', (event, _contents, url, error, _cert, callback) => {
+    console.error(`Certificate error for ${url}: ${error}`);
+    callback(false);
+  });
+}

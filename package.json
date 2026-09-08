@@ -1,0 +1,23 @@
+{
+  "name": "capito-desktop",
+  "productName": "Capito",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Capito for the desktop — record lectures and meetings, get notes and flashcards",
+  "author": "Vitthal Goel <contact@vitthalgoel.com>",
+  "homepage": "https://trycapito.com",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "node scripts/dev.js",
+    "build": "electron-builder",
+    "build:win": "electron-builder --win",
+    "build:mac": "electron-builder --mac",
+    "build:linux": "electron-builder --linux",
+    "pack": "electron-builder --dir"
+  },
+  "devDependencies": {
+    "electron": "^44.2.0",
+    "electron-builder": "^26.15.3"
+  }
+}

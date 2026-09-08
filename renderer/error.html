@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Capito</title>
+    <style>
+      /* The palette mirrors app-capito's tokens so a failed load still looks
+         like the product rather than a browser error page. */
+      :root {
+        --cream: oklch(0.9821 0 0);
+        --raised: oklch(0.9911 0 0);
+        --text: oklch(0.2435 0 0);
+        --text-secondary: oklch(0.5032 0 0);
+        --text-muted: oklch(0.62 0 0);
+        --primary: oklch(0.4341 0.0392 41.9938);
+        --on-primary: oklch(1 0 0);
+        --border: oklch(0.9 0 0);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --cream: oklch(0.1776 0 0);
+          --raised: oklch(0.235 0 0);
+          --text: oklch(0.9491 0 0);
+          --text-secondary: oklch(0.7699 0 0);
+          --text-muted: oklch(0.62 0 0);
+          --primary: oklch(0.9247 0.0524 66.1732);
+          --on-primary: oklch(0.2029 0.024 200.1962);
+          --border: oklch(0.3 0 0);
+        }
+      }
+
+      * { box-sizing: border-box; }
+
+      html, body {
+        height: 100%;
+        margin: 0;
+      }
+
+      body {
+        display: grid;
+        place-items: center;
+        padding: 32px;
+        background: var(--cream);
+        color: var(--text);
+        font: 400 15px/1.55 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+        cursor: default;
+      }
+
+      main {
+        width: 100%;
+        max-width: 420px;
+        text-align: center;
+      }
+
+      .mark { width: 56px; height: 56px; margin-bottom: 22px; }
+      .mark--light { display: block; margin-inline: auto; }
+      .mark--dark { display: none; }
+      @media (prefers-color-scheme: dark) {
+        .mark--light { display: none; }
+        .mark--dark { display: block; margin-inline: auto; }
+      }
+
+      h1 {
+        margin: 0 0 8px;
+        font-size: 21px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+
+      p {
+        margin: 0 auto;
+        max-width: 34ch;
+        color: var(--text-secondary);
+      }
+
+      .actions {
+        display: flex;
+        gap: 10px;
+        justify-content: center;
+        margin-top: 26px;
+      }
+
+      button {
+        padding: 9px 18px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        font: inherit;
+        font-weight: 500;
+        cursor: pointer;
+        transition: opacity 120ms ease, background-color 120ms ease;
+      }
+      button:hover { opacity: 0.88; }
+      button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+      .primary { background: var(--primary); color: var(--on-primary); }
+      .secondary { background: var(--raised); color: var(--text); border-color: var(--border); }
+
+      .detail {
+        margin-top: 26px;
+        font-size: 12px;
+        color: var(--text-muted);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        word-break: break-all;
+        user-select: text;
+      }
+
+      .retrying { pointer-events: none; opacity: 0.6; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <img class="mark mark--light" src="logo.png" alt="" />
+      <img class="mark mark--dark" src="logo-white.png" alt="" />
+
+      <h1 id="title">Can’t reach Capito</h1>
+      <p id="message">
+        Check your internet connection. Your recordings are safe — anything already uploaded is on
+        your account.
+      </p>
+
+      <div class="actions">
+        <button class="primary" id="retry" type="button">Try again</button>
+        <button class="secondary" id="browser" type="button">Open in browser</button>
+      </div>
+
+      <p class="detail" id="detail"></p>
+    </main>
+
+    <script>
+      const params = new URLSearchParams(location.search);
+      const code = params.get('code') || '';
+      const description = params.get('description') || '';
+
+      // A crash is a different problem from a dead connection, and the advice
+      // that helps is different too.
+      if (code === 'crash') {
+        document.getElementById('title').textContent = 'Capito stopped responding';
+        document.getElementById('message').textContent =
+          'Reloading usually clears it. If it keeps happening, restart the app.';
+      }
+
+      const detail = [description, code && `(${code})`].filter(Boolean).join(' ');
+      document.getElementById('detail').textContent = detail;
+
+      const retry = document.getElementById('retry');
+      retry.addEventListener('click', () => {
+        retry.classList.add('retrying');
+        retry.textContent = 'Reconnecting…';
+        window.capitoDesktop.retry();
+      });
+
+      document.getElementById('browser').addEventListener('click', () => {
+        window.capitoDesktop.openInBrowser();
+      });
+
+      // Coming back online is the common case; take the click off the user.
+      window.addEventListener('online', () => window.capitoDesktop.retry());
+    </script>
+  </body>
+</html>

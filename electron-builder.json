@@ -1,0 +1,57 @@
+{
+  "appId": "com.trycapito.desktop",
+  "productName": "Capito",
+  "copyright": "Copyright © 2026 Capito",
+  "directories": {
+    "output": "dist",
+    "buildResources": "build"
+  },
+  "files": [
+    "main.js",
+    "preload.js",
+    "lib/**/*",
+    "renderer/**/*",
+    "package.json"
+  ],
+  "extraMetadata": {
+    "main": "main.js"
+  },
+  "protocols": [
+    {
+      "name": "Capito",
+      "schemes": ["capito"],
+      "role": "Viewer"
+    }
+  ],
+  "win": {
+    "icon": "build/icon.png",
+    "target": [
+      { "target": "nsis", "arch": ["x64"] }
+    ]
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "shortcutName": "Capito"
+  },
+  "mac": {
+    "icon": "build/icon.png",
+    "category": "public.app-category.productivity",
+    "target": [
+      { "target": "dmg", "arch": ["arm64", "x64"] }
+    ],
+    "hardenedRuntime": true,
+    "entitlements": "build/entitlements.mac.plist",
+    "entitlementsInherit": "build/entitlements.mac.plist",
+    "extendInfo": {
+      "NSMicrophoneUsageDescription": "Capito needs your microphone to record lectures and meetings."
+    }
+  },
+  "linux": {
+    "icon": "build/icon.png",
+    "category": "Office",
+    "target": ["AppImage", "deb"]
+  }
+}
