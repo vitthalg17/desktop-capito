@@ -57,6 +57,21 @@ jobs:
             exit 1
           fi
 
+      - name: Check the release token is present
+        # Without it the build runs for ten minutes and then fails inside an
+        # upload with a bare 401 that never names the missing credential.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "RELEASES_TOKEN is not set on this repository." >&2
+            echo "Make a fine-grained PAT with Contents: read and write on" >&2
+            echo "vitthalg17/capito-releases and add it as that secret." >&2
+            echo "See README -> Shipping an update." >&2
+            exit 1
+          fi
+
       - run: npm ci
 
       - name: Build and upload to the draft release

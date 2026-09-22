@@ -34,7 +34,7 @@ variable.
 ## Shipping an update
 
 ```bash
-npm run release:patch    # 1.0.0 → 1.0.1, commits, tags v1.0.1, pushes
+npm run release:patch    # 1.0.1 → 1.0.2, commits, tags v1.0.2, pushes
 ```
 
 That is the whole thing. The tag fires `.github/workflows/release.yml`, which builds
@@ -51,14 +51,36 @@ https://github.com/vitthalg17/capito-releases/releases/latest/download/Capito-Se
 https://github.com/vitthalg17/capito-releases/releases/latest/download/Capito-arm64.dmg
 ```
 
-### One-time setup
+### Setup, and the one step left
 
-1. Create **`vitthalg17/capito-releases`** as a **public** repo. It holds installers and
-   nothing else. It has to be public: `electron-updater` reads the release feed from
-   inside the shipped app, and reading a private repo would mean putting a GitHub token in
-   every copy of Capito on every student's laptop.
-2. Make a fine-grained PAT with **Contents: Read and write** on `capito-releases` only.
-3. Add it to *this* repo as the actions secret **`RELEASES_TOKEN`**.
+`vitthalg17/capito-releases` **exists and is public**, and 1.0.0 and 1.0.1 are published
+in it. It has to be public: `electron-updater` reads the release feed from inside the
+shipped app, and reading a private repo would mean putting a GitHub token in every copy
+of Capito on every student's laptop.
+
+Both of those releases were built and uploaded **from a laptop**, not by CI, to prove the
+feed and the update path end to end. CI cannot publish yet, because it needs a credential
+that only a human can mint:
+
+1. Make a fine-grained PAT at <https://github.com/settings/personal-access-tokens/new>
+   with **Contents: Read and write**, scoped to `capito-releases` **only**.
+2. `gh secret set RELEASES_TOKEN --repo vitthalg17/desktop-capito`, and paste it.
+
+Until that secret exists the workflow stops on its first step and says so, rather than
+building for ten minutes and failing inside an upload with a bare 401. Once it is there,
+`npm run release:patch` is the whole release process and the next version is 1.0.2.
+
+### Building locally on a Smart App Control machine
+
+`npm run build:win` fails intermittently here with `⨯ spawn UNKNOWN` — no code, no
+message. That is Windows Smart App Control (enforced on this machine) refusing to execute
+the freshly built, unsigned `Capito-Setup.__uninstaller.exe` that NSIS runs to generate
+the uninstaller. It is intermittent rather than fatal: **run the build again**, and it
+usually goes through on the second attempt.
+
+The GitHub runners have no Smart App Control, so CI never sees this. Signing the binaries
+is what actually fixes it. Same root cause as the note under Local transcription, and the
+same reason that experiment cannot run here at all.
 
 ### How the update behaves
 
