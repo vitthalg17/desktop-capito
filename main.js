@@ -45,6 +45,7 @@ const {
 } = require('./lib/desktop-auth');
 
 const isMac = process.platform === 'darwin';
+const isLinux = process.platform === 'linux';
 
 /** The scheme the browser hands a finished sign-in back on. */
 const PROTOCOL = 'capito';
@@ -173,7 +174,12 @@ function createWindow() {
     title: 'Capito',
     backgroundColor: nativeTheme.shouldUseDarkColors ? BACKGROUND.dark : BACKGROUND.light,
     autoHideMenuBar: !isMac,
-    icon: process.platform === 'linux' ? path.join(__dirname, 'build', 'icon.png') : undefined,
+    // Linux alone needs the window icon set in code; Windows and macOS take it
+    // from the executable. Spread rather than `icon: undefined`, which Electron
+    // warns about on every launch, and `renderer/` rather than `build/` because
+    // only the paths in electron-builder's `files` list survive packaging —
+    // the same trap lib/tray.js documents.
+    ...(isLinux ? { icon: path.join(__dirname, 'renderer', 'logo.png') } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
