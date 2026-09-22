@@ -1,0 +1,87 @@
+name: Release
+
+# Push a version tag and installed copies of Capito pick the build up by
+# themselves. `npm run release:patch` from a clean tree does the whole thing:
+# it bumps package.json, commits, tags v<version>, and pushes the tag here.
+#
+# Artifacts go to the public vitthalg17/capito-releases repo, not this one:
+# electron-updater reads the release feed from inside the shipped app, and a
+# private repo can only be read with a token, which is not a thing an
+# installed app may carry. Source stays here; binaries live there.
+on:
+  push:
+    tags:
+      - 'v*'
+  # Re-run a release whose build failed, without re-tagging.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One platform failing must not strand the others half-published; the
+      # draft simply stays a draft until everything is in.
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            script: build:win
+          - os: macos-latest
+            script: build:mac
+          - os: ubuntu-latest
+            script: build:linux
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Check the tag matches package.json
+        # The version in package.json is what electron-updater compares
+        # against, and what names the release. A tag that disagrees with it
+        # produces a release nobody will ever be offered.
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          pkg="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$pkg" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $pkg" >&2
+            exit 1
+          fi
+
+      - run: npm ci
+
+      - name: Build and upload to the draft release
+        env:
+          # A fine-grained PAT with Contents: read and write on
+          # vitthalg17/capito-releases. electron-builder looks for GH_TOKEN.
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: npm run ${{ matrix.script }} -- --publish always
+
+  publish:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Until this step runs the release is a draft, which electron-updater
+      # ignores — so nobody is ever offered a version whose Windows installer
+      # is still uploading.
+      - name: Take the release out of draft
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          gh release edit "v$version" \
+            --repo vitthalg17/capito-releases \
+            --draft=false \
+            --latest

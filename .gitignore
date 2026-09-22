@@ -1,2 +1,8 @@
 node_modules/
 dist/
+
+# Local-ASR experiment: binaries and models, fetched not committed.
+.local-asr/
+
+# Scratch scripts for the parked experiment, kept out of the repo.
+.tts.js

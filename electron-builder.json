@@ -11,7 +11,18 @@
     "preload.js",
     "lib/**/*",
     "renderer/**/*",
-    "package.json"
+    "package.json",
+    "node_modules/**/*",
+    "!lib/local-asr.js",
+    "!renderer/local-asr-test.html"
+  ],
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "vitthalg17",
+      "repo": "capito-releases",
+      "releaseType": "draft"
+    }
   ],
   "extraMetadata": {
     "main": "main.js"
@@ -25,6 +36,7 @@
   ],
   "win": {
     "icon": "build/icon.png",
+    "artifactName": "Capito-Setup.${ext}",
     "target": [
       { "target": "nsis", "arch": ["x64"] }
     ]
@@ -39,8 +51,10 @@
   "mac": {
     "icon": "build/icon.png",
     "category": "public.app-category.productivity",
+    "artifactName": "Capito-${arch}.${ext}",
     "target": [
-      { "target": "dmg", "arch": ["arm64", "x64"] }
+      { "target": "dmg", "arch": ["arm64", "x64"] },
+      { "target": "zip", "arch": ["arm64", "x64"] }
     ],
     "hardenedRuntime": true,
     "entitlements": "build/entitlements.mac.plist",
@@ -52,6 +66,7 @@
   "linux": {
     "icon": "build/icon.png",
     "category": "Office",
+    "artifactName": "Capito-${arch}.${ext}",
     "target": ["AppImage", "deb"]
   }
 }

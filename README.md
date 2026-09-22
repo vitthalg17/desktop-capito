@@ -12,7 +12,11 @@ What it adds over a browser tab:
 - **Google sign-in in the user's real browser**, not in the app window (see below)
 - microphone granted to Capito's origin only; camera, USB, HID and serial always refused
 - links to other sites open in the default browser, so the window can only ever be Capito
-- a warning before closing while a recording or upload is still in flight
+- **closing the window leaves Capito running**, in the tray, so a scheduled class
+  still records with nothing on screen
+- a warning before quitting while a recording or upload is still in flight
+- **auto-update**, which waits for a class to finish before it downloads and never
+  restarts on its own (see below)
 - an offline page that retries by itself when the connection comes back
 
 ## Running it
@@ -27,6 +31,170 @@ npm run dev -- http://localhost:3005    # or any other origin
 `CAPITO_URL` does the same thing as the `dev` argument if you would rather set an environment
 variable.
 
+## Shipping an update
+
+```bash
+npm run release:patch    # 1.0.0 → 1.0.1, commits, tags v1.0.1, pushes
+```
+
+That is the whole thing. The tag fires `.github/workflows/release.yml`, which builds
+Windows, macOS and Linux on their own runners, uploads each one to a **draft** release in
+the public `vitthalg17/capito-releases` repo, and publishes the release once all three are
+in. Installed copies pick it up within six hours; a draft is invisible to them, so nobody
+is ever offered a version whose installer is still uploading.
+
+The download link for the site is stable across releases, because the artifacts are named
+without the version:
+
+```
+https://github.com/vitthalg17/capito-releases/releases/latest/download/Capito-Setup.exe
+https://github.com/vitthalg17/capito-releases/releases/latest/download/Capito-arm64.dmg
+```
+
+### One-time setup
+
+1. Create **`vitthalg17/capito-releases`** as a **public** repo. It holds installers and
+   nothing else. It has to be public: `electron-updater` reads the release feed from
+   inside the shipped app, and reading a private repo would mean putting a GitHub token in
+   every copy of Capito on every student's laptop.
+2. Make a fine-grained PAT with **Contents: Read and write** on `capito-releases` only.
+3. Add it to *this* repo as the actions secret **`RELEASES_TOKEN`**.
+
+### How the update behaves
+
+`lib/updater.js`, and every line of it follows from Capito living in the tray rather than
+in the foreground:
+
+- **It checks every six hours**, first check a minute after launch.
+- **It will not download during a class.** The check is cheap, the 110 MB installer is not,
+  and the same connection is busy shipping lecture audio part by part. If a recording or
+  upload is in flight the download is deferred ten minutes and retried, as many times as
+  it takes.
+- **It never restarts by itself.** `autoInstallOnAppQuit` stages the update and applies it
+  the next time the user quits, which is the only moment nothing can be lost. "Restart
+  Now" is offered — only when nothing is recording and the window is actually on screen —
+  and the tray menu says a version is waiting for the long stretches when it isn't.
+- **The install is silent** (`/S`), so applying a patch does not walk a student back
+  through the directory picker. electron-updater falls back to the visible installer if
+  the silent run fails.
+- **It is quiet when nobody asked.** A background check that fails — offline, or an
+  unsigned macOS build, which cannot self-update at all — is logged and dropped. Only
+  Help → Check for Updates… answers back.
+
+macOS auto-update needs a Developer ID signature; until the build is signed the check
+fails there with "Could not get code signature", which is logged and otherwise ignored.
+The `zip` target is already in `electron-builder.json` for when signing lands, because
+`electron-updater` needs it on macOS. Windows NSIS updates work unsigned.
+
+## Local transcription (experiment, PARKED)
+
+**Parked, not deleted.** The code is intact but unwired — no menu item, no IPC, and excluded
+from the packaged build. Transcription stays on `gpt-4o-mini-transcribe` in the Supabase edge
+function, which is unchanged throughout. `main.js` has the blocks to uncomment to revive it.
+
+It stopped on one thing. Hindi is a requirement, and the model that won on both speed and
+memory is English-only. Whisper large-v3-turbo does Hindi at 2 GB and 4.8x real time; whether
+that is good enough was never measured, because the audio for both Hindi recordings is gone
+from storage (the rows are there, the objects 404). Worth knowing when this is picked up
+again: the API's own transcript of that Hinglish lecture is itself rough, so the bar a local
+model has to clear is lower than it looks.
+
+An evaluation harness, not a feature. The question it exists to answer is whether an ASR model
+run on the student's own machine is good enough to replace the transcription API, and what it
+costs in RAM and wall time.
+
+To revive: uncomment the blocks marked PARKED in `main.js` and `lib/menu.js`, drop the two
+`!lib/local-asr.js` / `!renderer/local-asr-test.html` exclusions from `electron-builder.json`,
+then
+
+```bash
+npm run fetch:local-asr    # ~520 MB down, 680 MB on disk, into .local-asr/ (gitignored)
+npm run dev                # then Help → Local Transcription (experiment)…
+```
+
+Drop in a lecture (webm, m4a, mp3, wav) and it reports the transcript beside the numbers that
+decide this: audio length, wall time, speed as a multiple of real time, and the child process's
+**peak RAM**, read from Windows' own `PeakWorkingSet64` rather than estimated.
+
+Three choices in `lib/local-asr.js` worth knowing:
+
+- **The one-shot CLI**, not sherpa's Node addon or its websocket server. Capito transcribes in
+  batches after a class, so it never needs a model resident the way a dictation app does —
+  spawn, transcribe, exit, idle cost zero. A separate process is also the only way the memory
+  figure means anything, uncontaminated by Electron's own footprint.
+- **The renderer decodes the audio.** sherpa wants 16 kHz mono PCM and the recordings are
+  webm/opus; Chromium already has every decoder, so the page resamples with an
+  `OfflineAudioContext` and hands over a WAV. No ffmpeg to ship.
+- **Its own preload.** `preload-local-asr.js` is attached only to this local page. Handing
+  app.trycapito.com the ability to run a native binary over arbitrary bytes is not a trade
+  worth making for an experiment, so the bridge never reaches the site's preload.
+
+### What it measured
+
+Ten minutes of real far-field lecture audio, 4 threads, 22-core desktop CPU, no GPU:
+
+| Model | On disk | Wall time | Speed | Peak RAM | Hindi |
+|---|---|---|---|---|---|
+| Parakeet unified-en 0.6B | 663 MB | 36.6 s | 16.4× | 1374 MB | no |
+| Whisper large-v3-turbo | 1036 MB | 125.8 s | 4.8× | 1965 MB | yes |
+| Omnilingual ASR 300M CTC v2 | 349 MB | 65.7 s | 9.1× | 1176 MB | yes |
+
+Parakeet at 1, 2 and 4 threads took 68.8 s, 44.3 s and 33.5 s — and peaked at 1373, 1374 and
+1374 MB. **Memory does not move with thread count.** It is model weights plus onnxruntime's
+fixed arenas, so each model has a floor and threads buy only speed. Even single-threaded
+Parakeet runs 8.7× faster than real time, which is the shape that matters: this happens in the
+background after a class, not while anyone waits.
+
+On quality, Parakeet was clearly best on English — punctuation, casing and technical vocabulary
+(ICT, 5G core, IoT, 6G) intact. Whisper was close but dropped patches into nonsense. Omnilingual
+is a CTC model with no casing or punctuation at all and made real word errors, so despite winning
+on RAM it is not a candidate for primary use.
+
+Two flaws that apply to all of them:
+
+- **Generation names break**: "2G, 3G, 4G, 5G" came out as "the 2, G3, G4, G, 5G".
+- **Sentence boundaries follow the VAD, not the grammar.** Each utterance is transcribed
+  independently, so a sentence split across a pause starts lowercase and ends with a stray full
+  stop. Longer `--silero-vad-min-silence-duration`, or sherpa's `sherpa-onnx-offline-punctuation`
+  as a second pass, is where to look.
+
+### Which models can do Hindi
+
+Decided by the vocabulary, not the marketing:
+
+| Model | Vocab | Devanagari |
+|---|---|---|
+| Parakeet unified-en 0.6B | 1025 tokens | none — English only, as the name says |
+| Whisper large-v3-turbo | 50257 tokens | base64 byte-level BPE, so yes |
+| Omnilingual ASR 300M | 10288 tokens | 93 characters |
+
+Whisper's `tokens.txt` is worth a note: it holds base64-encoded byte pairs (`IQ==`, `Ig==`), so
+grepping it for Devanagari finds nothing and means nothing. Hindi is one of its 99 languages.
+
+**None of this has been tested on Hindi audio yet** — the two Hindi recordings in the database
+have rows but their storage objects are gone (404). The test window takes a model and a language,
+so any Hindi file dropped into it answers this.
+
+### Smart App Control
+
+**This will not run on a machine with Windows Smart App Control enabled**, which includes most
+clean-installed Windows 11. SAC refuses to execute any unsigned binary, and the sherpa-onnx
+release binaries are unsigned. It blocks the `.exe` and the `.node` addon alike, and neither
+`Unblock-File` nor moving the file helps — there is no mark-of-the-web to clear, the refusal is
+on the signature.
+
+`status()` reads `HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy\VerifiedAndReputablePolicyState`
+and the test window says so before you pick a file, because Windows reports the refusal to Node
+as a bare `spawn UNKNOWN` — no code, no message.
+
+Turning SAC off is **irreversible without reinstalling Windows**, so it is not a step to take
+casually for an experiment. The alternatives are a machine that has it off (any upgraded rather
+than clean-installed Windows 11, and all of Windows 10), or WSL with the Linux binaries.
+
+This matters beyond the experiment: it is a harder blocker than the SmartScreen warning noted
+above. SmartScreen warns and lets the user through; SAC blocks outright. **Shipping local
+transcription means signing the native binaries, not just the installer.**
+
 ## Building installers
 
 ```bash
@@ -38,6 +206,15 @@ npm run build:linux   # AppImage + deb
 Nothing is code-signed yet. Windows will show a SmartScreen warning until the installer is signed;
 macOS needs a Developer ID plus notarisation before the dmg will open on another machine, and the
 microphone entitlement is already in `build/entitlements.mac.plist` for when that happens.
+
+`nsis.runAfterFinish` is **off**, and that is deliberate. With it on, the finish page's "Run Capito"
+checkbox calls `StdUtils::ExecShellAsUser` on the installer's UI thread, so the window stops
+pumping messages until Windows has cold-started a 235 MB unsigned binary past Defender and
+SmartScreen. Windows paints it as "not responding" and the installer looks hung at the last step.
+Traced it: the window went unresponsive for ten seconds the instant the launch fired, and longer on
+a cold cache. Signing the binary is what actually fixes the underlying delay; until then the
+checkbox is simply not worth the way it makes a working install look broken. Launch from the
+shortcut instead.
 
 ## How sign-in works
 
@@ -78,13 +255,34 @@ Supabase → Auth → URL Configuration must list `https://app.trycapito.com/aut
 | `lib/desktop-auth.js` | the sign-in nonce and `capito://` link parsing |
 | `lib/window-state.js` | remembering window geometry across launches |
 | `lib/menu.js` | the application menu (Back/Forward/Home matter here — there is no address bar) |
+| `lib/tray.js` | the tray icon: the way back to a window that closed into the background |
+| `lib/updater.js` | checking for, downloading and staging a new version |
+| `lib/local-asr.js` | the local-transcription experiment (parked): sherpa-onnx, timing, peak RAM |
+| `preload-local-asr.js` | its bridge, attached only to the test window |
+| `renderer/local-asr-test.html` | the test window itself |
 | `preload.js` | the whole `window.capitoDesktop` bridge |
 | `renderer/error.html` | the offline / crash page |
 
 ## Not done yet
 
-- **Auto-update.** `electron-updater` plus a publish target; without it, an installed copy stays on
-  whatever version it was installed at. Worth adding before this goes to real users.
-- **Code signing**, per the note above.
-- **A tray icon / global hotkey** to start a recording without focusing the window. The web app has
-  no API for it yet, so it would need a small hook on the page side.
+- **Code signing**, per the note above. It is also what unblocks auto-update on macOS.
+- **A global hotkey** to start a recording without focusing the window. The tray icon is in place,
+  but the web app has no API to start a recording from outside the page, so this still needs a
+  small hook on the page side.
+- **Keeping the machine awake** for a scheduled class. `backgroundThrottling` is off so the
+  renderer's timers keep firing while the window is hidden, but nothing holds a
+  `powerSaveBlocker`, so a laptop that sleeps still sleeps through the class.
+
+## Closing versus quitting
+
+Closing the window hides it; the process stays up with a tray icon, and Capito only exits through
+Quit in that tray menu (or File → Exit). This is what makes the schedule useful — `useAutoRecord`
+in the web app ticks every 15 seconds and can only start a recording while the app is alive, so
+closing the window had to stop meaning "quit".
+
+Two details that follow from it:
+
+- `webPreferences.backgroundThrottling` is **false**. Chromium throttles timers hard in a hidden
+  window, which is exactly the state the app now spends most of its time in.
+- the recording-in-flight warning moved from `close` to `before-quit`. Closing no longer interrupts
+  a recording, so there is nothing to warn about until the process is really going away.

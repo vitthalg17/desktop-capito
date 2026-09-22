@@ -7,6 +7,7 @@ const {
   dialog,
   ipcMain,
   nativeTheme,
+  Notification,
   session,
   shell,
   systemPreferences,
@@ -15,6 +16,27 @@ const {
 const { APP_URL, isInAppUrl } = require('./lib/urls');
 const { restoreWindowState, trackWindowState } = require('./lib/window-state');
 const { buildMenu } = require('./lib/menu');
+const { createTray } = require('./lib/tray');
+const { initUpdater, checkNow: checkForUpdates, disposeUpdater } = require('./lib/updater');
+/* ------------------------------------------------------------------ */
+/* Local transcription — PARKED                                        */
+/*                                                                     */
+/* The experiment is intact but unwired: nothing below reaches it, and */
+/* electron-builder no longer packages it. Transcription stays with    */
+/* gpt-4o-mini-transcribe in the Supabase edge function, untouched.    */
+/*                                                                     */
+/* It got as far as real numbers on a 10-minute lecture (see "Local    */
+/* transcription" in the README) and stopped on one thing: Hindi is    */
+/* required, and the model that won on speed and memory is English     */
+/* only. Whisper large-v3-turbo does Hindi at 2 GB and 4.8x real time; */
+/* whether that is good enough was never measured, because the Hindi   */
+/* recordings' audio is gone from storage.                             */
+/*                                                                     */
+/* To revive: uncomment this require, the four blocks marked PARKED    */
+/* below, the menu item in lib/menu.js, and the two experiment entries */
+/* in electron-builder.json's `files`. Then `npm run fetch:local-asr`. */
+/* ------------------------------------------------------------------ */
+// const localAsr = require('./lib/local-asr');
 const {
   beginAuth,
   consumeAuthNonce,
@@ -40,8 +62,15 @@ const ALLOWED_PERMISSIONS = new Set([
 ]);
 
 let mainWindow = null;
-/** Set once the close guard is satisfied, so close() is not blocked a second time. */
-let closeConfirmed = false;
+let tray = null;
+// PARKED: /** The local-transcription experiment's window, when it is open. */
+// let asrWindow = null;
+/** True once a real quit is under way, so the window may actually close. */
+let isQuitting = false;
+/** Set once the quit guard is satisfied, so quit is not blocked a second time. */
+let quitConfirmed = false;
+/** The background hint is worth saying once, not every time the window closes. */
+let announcedBackground = false;
 
 /* ------------------------------------------------------------------ */
 /* Session policy                                                      */
@@ -151,6 +180,10 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
+      // A scheduled class starts while nobody is looking at the window, and
+      // useAutoRecord only notices because its timer keeps firing. Chromium
+      // would otherwise throttle it hard once the window is hidden.
+      backgroundThrottling: false,
     },
   });
 
@@ -183,6 +216,40 @@ function createWindow() {
   mainWindow.loadURL(APP_URL);
 }
 
+// PARKED — the local-transcription experiment's window.
+// /**
+//  * The local-transcription experiment.
+//  *
+//  * Its own window, its own preload, and a local file:// page — none of the
+//  * shell's ordinary session policy applies to it, and more to the point the
+//  * `capitoAsr` bridge it gets is never handed to anything loaded from the web.
+//  */
+// function openLocalAsrWindow() {
+//   if (asrWindow && !asrWindow.isDestroyed()) {
+//     asrWindow.show();
+//     asrWindow.focus();
+//     return;
+//   }
+//
+//   asrWindow = new BrowserWindow({
+//     width: 840,
+//     height: 860,
+//     title: 'Local transcription',
+//     autoHideMenuBar: true,
+//     backgroundColor: nativeTheme.shouldUseDarkColors ? BACKGROUND.dark : BACKGROUND.light,
+//     webPreferences: {
+//       preload: path.join(__dirname, 'preload-local-asr.js'),
+//       contextIsolation: true,
+//       nodeIntegration: false,
+//       sandbox: true,
+//     },
+//   });
+//
+//   applyNavigationPolicy(asrWindow.webContents);
+//   asrWindow.on('closed', () => { asrWindow = null; });
+//   asrWindow.loadFile(path.join(__dirname, 'renderer', 'local-asr-test.html'));
+// }
+
 /**
  * The site already guards a recording or upload in flight with a beforeunload
  * handler, but Electron cancels such an unload silently — the window would just
@@ -201,27 +268,74 @@ async function isWorkInFlight(win) {
   }
 }
 
+/**
+ * Closing the window puts Capito in the background instead of quitting it.
+ *
+ * A schedule can only start a recording while the app is alive, so the window
+ * going away must not take the process with it. The tray icon is the way back
+ * in, and Quit there is the way out.
+ */
 function handleClose(event) {
-  if (closeConfirmed || !mainWindow) return;
+  if (isQuitting || !mainWindow) return;
+  event.preventDefault();
+  mainWindow.hide();
+  announceBackground();
+}
+
+/** Worth saying once — the first time the window vanishes without quitting. */
+function announceBackground() {
+  if (announcedBackground || !Notification.isSupported()) return;
+  announcedBackground = true;
+  new Notification({
+    title: 'Capito is still running',
+    body: 'Scheduled classes keep recording. Quit from the tray icon to stop.',
+  }).show();
+}
+
+/**
+ * The updater has already made sure nothing is recording before it offers to
+ * restart, so the guard below must not ask a second time — and must not be
+ * able to cancel the quit, which would leave the installer running over a
+ * live app.
+ */
+function allowQuitForInstall() {
+  quitConfirmed = true;
+  isQuitting = true;
+}
+
+/**
+ * The recording guard belongs to quitting now rather than closing: closing
+ * leaves the recording running, so there is nothing to warn about until the
+ * process is actually about to go.
+ */
+function handleBeforeQuit(event) {
+  if (quitConfirmed || !mainWindow || mainWindow.isDestroyed()) {
+    isQuitting = true;
+    return;
+  }
   event.preventDefault();
 
   const win = mainWindow;
   isWorkInFlight(win).then((busy) => {
     if (win.isDestroyed()) return;
     if (busy) {
+      // The window is probably hidden by now, and a dialog parented to a
+      // hidden window is no warning at all.
+      if (!win.isVisible()) win.show();
       const choice = dialog.showMessageBoxSync(win, {
         type: 'warning',
         title: 'Recording in progress',
         message: 'A recording or upload is still running.',
-        detail: 'Closing now discards the audio that has not been uploaded yet.',
-        buttons: ['Keep Recording', 'Close Anyway'],
+        detail: 'Quitting now discards the audio that has not been uploaded yet.',
+        buttons: ['Keep Recording', 'Quit Anyway'],
         defaultId: 0,
         cancelId: 0,
       });
       if (choice !== 1) return;
     }
-    closeConfirmed = true;
-    win.close();
+    quitConfirmed = true;
+    isQuitting = true;
+    app.quit();
   });
 }
 
@@ -245,7 +359,10 @@ function registerProtocolClient() {
 }
 
 function focusMainWindow() {
-  if (!mainWindow) return;
+  if (!mainWindow) {
+    createWindow();
+    return;
+  }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -335,18 +452,40 @@ if (!app.requestSingleInstanceLock()) {
     buildMenu({
       getWindow: () => mainWindow,
       goHome: (win) => win.loadURL(APP_URL),
+      checkForUpdates: () => checkForUpdates({ fromMenu: true }),
+      // PARKED: openLocalAsr: openLocalAsrWindow,
     });
 
     createWindow();
-
-    app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    tray = createTray({
+      onOpen: () => focusMainWindow(),
+      onQuit: () => app.quit(),
     });
+
+    initUpdater({
+      getWindow: () => mainWindow,
+      // The recording lives in the page, so the page is the only thing that
+      // can answer this. Same question the quit guard asks.
+      isRecordingOrUploading: () =>
+        (mainWindow && !mainWindow.isDestroyed() ? isWorkInFlight(mainWindow) : Promise.resolve(false)),
+      beforeInstall: allowQuitForInstall,
+      // A staged update gets a second way in, for the long stretches when the
+      // window is closed and the tray is all there is.
+      onStatusChange: (state) => tray && tray.setUpdateState(state),
+    });
+
+    // The window is hidden rather than gone now, so the old
+    // "no windows left" check would never fire and a dock click would do
+    // nothing. focusMainWindow re-creates it only if it really is missing.
+    app.on('activate', () => focusMainWindow());
   });
 
-  app.on('window-all-closed', () => {
-    if (!isMac) app.quit();
-  });
+  app.on('before-quit', handleBeforeQuit);
+  app.on('will-quit', disposeUpdater);
+
+  // Not a reason to quit any more: the window hides rather than closes, and
+  // the tray keeps Capito reachable. Quitting is always deliberate now.
+  app.on('window-all-closed', () => {});
 
   ipcMain.on('capito:retry', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -369,6 +508,11 @@ if (!app.requestSingleInstanceLock()) {
     return true;
   });
 
+  // PARKED — the experiment's two calls.
+  // ipcMain.handle('capito-asr:status', () => localAsr.status());
+  // ipcMain.handle('capito-asr:transcribe', (_event, wav, options) =>
+  //   localAsr.transcribeWavBuffer(wav, options || {}));
+
   ipcMain.handle('capito:app-info', () => ({
     version: app.getVersion(),
     platform: process.platform,
@@ -382,3 +526,4 @@ if (!app.requestSingleInstanceLock()) {
     callback(false);
   });
 }
+
