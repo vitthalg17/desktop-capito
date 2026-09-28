@@ -1,7 +1,7 @@
 {
   "name": "capito-desktop",
   "productName": "Capito",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
   "description": "Capito for the desktop — record lectures and meetings, get notes and flashcards",
   "author": "Vitthal Goel <contact@vitthalgoel.com>",

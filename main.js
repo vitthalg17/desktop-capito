@@ -5,6 +5,7 @@ const {
   app,
   BrowserWindow,
   dialog,
+  globalShortcut,
   ipcMain,
   nativeTheme,
   Notification,
@@ -13,7 +14,9 @@ const {
   systemPreferences,
 } = require('electron');
 
-const { APP_URL, isInAppUrl } = require('./lib/urls');
+const { APP_URL, isInAppUrl, isAppOrigin } = require('./lib/urls');
+const { keepAwakeUntil, releaseKeepAwake } = require('./lib/power');
+const { showNotification } = require('./lib/notifications');
 const { restoreWindowState, trackWindowState } = require('./lib/window-state');
 const { buildMenu } = require('./lib/menu');
 const { createTray } = require('./lib/tray');
@@ -50,6 +53,17 @@ const isLinux = process.platform === 'linux';
 /** The scheme the browser hands a finished sign-in back on. */
 const PROTOCOL = 'capito';
 
+/**
+ * Windows attributes a notification to an AppUserModelID, and drops it
+ * silently if no Start-menu shortcut carries that ID. The installer's
+ * shortcut carries the appId from electron-builder.json, so the packaged app
+ * must claim the same one; a dev run claims its own executable instead.
+ */
+const APP_USER_MODEL_ID = 'com.trycapito.desktop';
+
+/** Start a capture from anywhere, or bring the running one forward. */
+const RECORD_SHORTCUT = 'CommandOrControl+Alt+R';
+
 /** Matches the themeColor pair the site declares, so first paint never flashes. */
 const BACKGROUND = { light: '#fafafa', dark: '#1a1a1a' };
 
@@ -72,6 +86,8 @@ let isQuitting = false;
 let quitConfirmed = false;
 /** The background hint is worth saying once, not every time the window closes. */
 let announcedBackground = false;
+/** The page's last report of what is recording; see capito:activity. */
+let activity = null;
 
 /* ------------------------------------------------------------------ */
 /* Session policy                                                      */
@@ -346,6 +362,71 @@ function handleBeforeQuit(event) {
 }
 
 /* ------------------------------------------------------------------ */
+/* The page's recording, seen from the tray                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Ask the page to do something with the capture. Starting or opening one
+ * brings the window forward, since the capture card is where it happens;
+ * finishing does not, because the whole point of finishing from the tray is
+ * not having to look.
+ */
+function sendCommand(type) {
+  if (type !== 'finish-recording') focusMainWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('capito:command', { type });
+}
+
+/** A notification was clicked: back to the window, at the thing it was about. */
+function openFromNotification(path) {
+  focusMainWindow();
+  if (!path || !mainWindow || mainWindow.isDestroyed()) return;
+  const current = mainWindow.webContents.getURL();
+  if (isAppOrigin(current)) {
+    // Client-side navigation keeps a recording in progress alive; a page
+    // load would not.
+    mainWindow.webContents.send('capito:command', { type: 'navigate', path });
+  } else {
+    mainWindow.loadURL(`${APP_URL}${path}`);
+  }
+}
+
+function registerRecordShortcut() {
+  try {
+    const ok = globalShortcut.register(RECORD_SHORTCUT, () => {
+      sendCommand(activity && activity.recording ? 'open-capture' : 'start-recording');
+    });
+    // Another app owns it: the tray still works, and saying nothing is
+    // better than stealing a shortcut someone relies on.
+    if (!ok) console.warn(`${RECORD_SHORTCUT} is taken by another app; the recording shortcut is off.`);
+  } catch (error) {
+    console.warn('Could not register the recording shortcut:', error && error.message);
+  }
+}
+
+/** The IPC is only honoured from Capito's own pages, never from a popup or an error page. */
+function fromApp(event) {
+  const frame = event.senderFrame;
+  return Boolean(frame && isAppOrigin(frame.url));
+}
+
+function sanitiseActivity(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const time = (value) => (Number.isFinite(value) ? value : null);
+  const next = raw.nextClass && typeof raw.nextClass.title === 'string'
+    ? { title: raw.nextClass.title.slice(0, 80), startsAt: time(raw.nextClass.startsAt) }
+    : null;
+  return {
+    recording: raw.recording === true,
+    paused: raw.paused === true,
+    label: typeof raw.label === 'string' ? raw.label.slice(0, 80) : null,
+    startedAt: time(raw.startedAt),
+    nextClass: next && next.startsAt ? next : null,
+    keepAwakeUntil: time(raw.keepAwakeUntil),
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* Sign-in handoff                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -440,6 +521,10 @@ if (!app.requestSingleInstanceLock()) {
     else app.whenReady().then(() => handleAuthDeepLink(url));
   });
 
+  if (process.platform === 'win32') {
+    app.setAppUserModelId(app.isPackaged ? APP_USER_MODEL_ID : process.execPath);
+  }
+
   app.whenReady().then(async () => {
     useBrowserLikeUserAgent();
     registerProtocolClient();
@@ -466,7 +551,10 @@ if (!app.requestSingleInstanceLock()) {
     tray = createTray({
       onOpen: () => focusMainWindow(),
       onQuit: () => app.quit(),
+      onCommand: sendCommand,
+      shortcutLabel: RECORD_SHORTCUT,
     });
+    registerRecordShortcut();
 
     initUpdater({
       getWindow: () => mainWindow,
@@ -487,7 +575,11 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on('before-quit', handleBeforeQuit);
-  app.on('will-quit', disposeUpdater);
+  app.on('will-quit', () => {
+    disposeUpdater();
+    globalShortcut.unregisterAll();
+    releaseKeepAwake();
+  });
 
   // Not a reason to quit any more: the window hides rather than closes, and
   // the tray keeps Capito reachable. Quitting is always deliberate now.
@@ -518,6 +610,19 @@ if (!app.requestSingleInstanceLock()) {
   // ipcMain.handle('capito-asr:status', () => localAsr.status());
   // ipcMain.handle('capito-asr:transcribe', (_event, wav, options) =>
   //   localAsr.transcribeWavBuffer(wav, options || {}));
+
+  ipcMain.on('capito:notify', (event, payload) => {
+    if (!fromApp(event)) return;
+    showNotification(payload, openFromNotification);
+  });
+
+  ipcMain.on('capito:activity', (event, raw) => {
+    if (!fromApp(event)) return;
+    activity = sanitiseActivity(raw);
+    if (!activity) return;
+    keepAwakeUntil(activity.keepAwakeUntil);
+    if (tray) tray.setActivity(activity);
+  });
 
   ipcMain.handle('capito:app-info', () => ({
     version: app.getVersion(),

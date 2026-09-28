@@ -17,6 +17,13 @@ What it adds over a browser tab:
 - a warning before quitting while a recording or upload is still in flight
 - **auto-update**, which waits for a class to finish before it downloads and never
   restarts on its own (see below)
+- **native notifications** for everything Capito does on its own — a class starting in five
+  minutes, a class recording and saved, a capture timer running out, notes ready — shown even
+  with the window closed to the tray, and opening the right note when clicked (see below)
+- **the tray carries the recording**: a red dot while a class records, and Start recording /
+  Open capture / Finish and save in its menu, so a lecture can be run without the window
+- **Ctrl+Alt+R** (⌘⌥R on a Mac) starts a capture from anywhere, or brings the running one forward
+- **keeping the laptop awake** through a recording and in the minutes before a scheduled class
 - an offline page that retries by itself when the connection comes back
 
 ## Running it
@@ -277,23 +284,55 @@ Supabase → Auth → URL Configuration must list `https://app.trycapito.com/aut
 | `lib/desktop-auth.js` | the sign-in nonce and `capito://` link parsing |
 | `lib/window-state.js` | remembering window geometry across launches |
 | `lib/menu.js` | the application menu (Back/Forward/Home matter here — there is no address bar) |
-| `lib/tray.js` | the tray icon: the way back to a window that closed into the background |
+| `lib/tray.js` | the tray icon: the way back to a window that closed into the background, and the recording's controls |
+| `lib/notifications.js` | native notifications on the page's behalf, click-to-open |
+| `lib/power.js` | keeping the machine awake through a class |
 | `lib/updater.js` | checking for, downloading and staging a new version |
 | `lib/local-asr.js` | the local-transcription experiment (parked): sherpa-onnx, timing, peak RAM |
 | `preload-local-asr.js` | its bridge, attached only to the test window |
 | `renderer/local-asr-test.html` | the test window itself |
-| `preload.js` | the whole `window.capitoDesktop` bridge |
+| `preload.js` | the whole `window.capitoDesktop` bridge: sign-in, notifications, activity, commands |
 | `renderer/error.html` | the offline / crash page |
+
+## Notifications, the tray, and keeping awake
+
+These are a conversation between the shell and the page, over the bridge in `preload.js`. The
+page decides *what* to say and *when* — it owns the schedule and the recorder — and the shell
+decides *how*:
+
+| Bridge call | Direction | What the shell does |
+|---|---|---|
+| `notify({ title, body, url, tag })` | page → shell | A native notification (`lib/notifications.js`). A click brings the window back and navigates to `url` client-side, so a recording in progress survives it. A newer notification with the same `tag` replaces the older. |
+| `setActivity({ recording, paused, label, startedAt, nextClass, keepAwakeUntil })` | page → shell | Re-renders the tray (`lib/tray.js`) and holds a `prevent-app-suspension` power blocker until `keepAwakeUntil` (`lib/power.js`). The page re-reports every 30 seconds. |
+| `onCommand(listener)` | shell → page | The tray's Start / Open capture / Finish and the global shortcut, plus `navigate` for notification clicks. |
+
+On the page side (`../app-capito`): `src/lib/notify.ts` (`alertUser` — a native notification in
+the shell, a toast plus a background-tab notification in a browser), `src/components/DesktopBridge.tsx`,
+and `src/components/NotesReadyWatcher.tsx`, which announces notes the moment they are written,
+however they got written. The 5-minute class reminder is in `src/hooks/useAutoRecord.ts`.
+
+Three details worth knowing:
+
+- **Windows needs an AppUserModelID** or it drops notifications silently. The packaged app claims
+  `com.trycapito.desktop`, the appId the installer puts on its Start-menu shortcut; a dev run
+  claims its own executable, which is why dev notifications say "Electron".
+- **Keep-awake is `prevent-app-suspension`**, not display sleep: the screen may turn off, the
+  system may not. Closing the lid still sleeps most laptops, and that is not ours to override —
+  it is the student's explicit choice. The page asks from 15 minutes before a class until just
+  after it should have started, and through every recording.
+- **Every bridge member added after 1.0 is optional** in the page's types, so the live site keeps
+  working in a 1.0.x shell that has not updated yet — it just falls back to toasts.
+
+The page half ships with the web app and the shell half with a desktop release; neither breaks
+without the other.
 
 ## Not done yet
 
 - **Code signing**, per the note above. It is also what unblocks auto-update on macOS.
-- **A global hotkey** to start a recording without focusing the window. The tray icon is in place,
-  but the web app has no API to start a recording from outside the page, so this still needs a
-  small hook on the page side.
-- **Keeping the machine awake** for a scheduled class. `backgroundThrottling` is off so the
-  renderer's timers keep firing while the window is hidden, but nothing holds a
-  `powerSaveBlocker`, so a laptop that sleeps still sleeps through the class.
+- **CI can publish** once `RELEASES_TOKEN` is set on this repository (see Shipping an update).
+  Until then releases are built and uploaded from a laptop, as 1.0.0 and 1.0.1 were.
+- **Waking a sleeping laptop** for a class. Keep-awake stops idle sleep; a laptop that is already
+  asleep, or has its lid shut, cannot be woken by Electron — that needs an OS wake timer.
 
 ## Closing versus quitting
 

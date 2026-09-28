@@ -5,10 +5,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 /**
  * The only bridge between the site and the shell.
  *
- * Two things use it: the offline page's Retry button, and `isDesktop`, which
- * lets the web app tell a desktop session apart from a browser tab if it ever
- * wants to (hiding an "install the app" prompt, say). Nothing here gives the
- * page filesystem, process, or network reach it would not have in a browser.
+ * The offline page's Retry button, Google sign-in in the real browser, and
+ * the tray: notifications, the recording state, and the tray's commands back
+ * to the page. Nothing here gives the page filesystem, process, or network
+ * reach it would not have in a browser.
  */
 contextBridge.exposeInMainWorld('capitoDesktop', {
   isDesktop: true,
@@ -27,4 +27,23 @@ contextBridge.exposeInMainWorld('capitoDesktop', {
   beginAuth: () => ipcRenderer.invoke('capito:begin-auth'),
   /** Open a URL in the default browser. Only auth origins are accepted. */
   openExternal: (url) => ipcRenderer.invoke('capito:open-external', url),
+  /**
+   * A native notification. `url` is an in-app path opened when it is clicked;
+   * `tag` replaces an earlier notification about the same thing.
+   */
+  notify: (payload) => ipcRenderer.send('capito:notify', payload),
+  /**
+   * What is recording and what is coming up: drives the tray, and how long
+   * the shell keeps the machine from sleeping.
+   */
+  setActivity: (activity) => ipcRenderer.send('capito:activity', activity),
+  /**
+   * The tray menu and the global shortcut, asking the page to start, open or
+   * finish a capture. Returns the unsubscribe.
+   */
+  onCommand: (listener) => {
+    const handler = (_event, command) => listener(command);
+    ipcRenderer.on('capito:command', handler);
+    return () => ipcRenderer.removeListener('capito:command', handler);
+  },
 });
