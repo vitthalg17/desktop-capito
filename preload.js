@@ -38,6 +38,13 @@ contextBridge.exposeInMainWorld('capitoDesktop', {
    */
   setActivity: (activity) => ipcRenderer.send('capito:activity', activity),
   /**
+   * The shell captures the computer's own audio when the page asks for a
+   * screen share: no picker, and it hears other apps. Windows only.
+   */
+  systemAudio: process.platform === 'win32',
+  /** Lend the page a user gesture, for a class that starts unattended. */
+  activate: () => ipcRenderer.invoke('capito:activate'),
+  /**
    * The tray menu and the global shortcut, asking the page to start, open or
    * finish a capture. Returns the unsubscribe.
    */

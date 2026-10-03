@@ -17,6 +17,7 @@ const {
 const { APP_URL, isInAppUrl, isAppOrigin } = require('./lib/urls');
 const { keepAwakeUntil, releaseKeepAwake } = require('./lib/power');
 const { showNotification } = require('./lib/notifications');
+const { applySystemAudio } = require('./lib/systemAudio');
 const { restoreWindowState, trackWindowState } = require('./lib/window-state');
 const { buildMenu } = require('./lib/menu');
 const { createTray } = require('./lib/tray');
@@ -206,6 +207,10 @@ function createWindow() {
       // useAutoRecord only notices because its timer keeps firing. Chromium
       // would otherwise throttle it hard once the window is hidden.
       backgroundThrottling: false,
+      // The recorder mixes the microphone and the computer's audio through
+      // Web Audio, and a scheduled class starts with nobody clicking; an
+      // AudioContext that waits for a gesture would record silence.
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
 
@@ -529,6 +534,7 @@ if (!app.requestSingleInstanceLock()) {
     useBrowserLikeUserAgent();
     registerProtocolClient();
     applyPermissionPolicy(session.defaultSession);
+    applySystemAudio(session.defaultSession);
 
     // macOS gates the microphone at the OS level; asking here means the first
     // recording does not fail on a permission the app never requested.
@@ -622,6 +628,16 @@ if (!app.requestSingleInstanceLock()) {
     if (!activity) return;
     keepAwakeUntil(activity.keepAwakeUntil);
     if (tray) tray.setActivity(activity);
+  });
+
+  // The share prompt refuses to open without a user gesture, and a scheduled
+  // online class starts with nobody at the keyboard. Running a no-op with
+  // `userGesture` gives the page the same few seconds of activation a click
+  // would, and nothing else.
+  ipcMain.handle('capito:activate', async (event) => {
+    if (!fromApp(event)) return false;
+    await event.sender.executeJavaScript('0', true);
+    return true;
   });
 
   ipcMain.handle('capito:app-info', () => ({
