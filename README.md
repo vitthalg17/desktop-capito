@@ -77,6 +77,14 @@ Until that secret exists the workflow stops on its first step and says so, rathe
 building for ten minutes and failing inside an upload with a bare 401. Once it is there,
 `npm run release:patch` is the whole release process and the next version is 1.0.2.
 
+### macOS signing and notarisation
+
+The Mac job signs with a Developer ID Application certificate and notarises with an App Store
+Connect API key, when these repo secrets exist: `MAC_CERT_P12_BASE64`, `MAC_CERT_PASSWORD`,
+`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`. Without them the Mac build still
+runs and comes out unsigned, with a warning in the run. The files they come from are kept off
+the repo, with the person who holds the Apple account.
+
 ### Building locally on a Smart App Control machine
 
 `npm run build:win` fails intermittently here with `⨯ spawn UNKNOWN` — no code, no
