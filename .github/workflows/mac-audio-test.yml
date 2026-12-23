@@ -1,0 +1,81 @@
+name: Mac computer audio
+
+# Packages the real capture code on a real Mac, plays a tone from another
+# program, and checks Capito hears it: once with the permission granted, once
+# refused. Nobody on the project has a Mac, so this is the test.
+on:
+  push:
+    branches: ['feat/mac-system-audio']
+  pull_request:
+    paths: ['lib/systemAudio.js', 'preload.js', 'electron-builder.json', 'package-lock.json', 'test/mac-audio/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hears-other-apps:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+
+      - name: Package the test app
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npx electron-builder --mac dir --arm64 --publish never \
+            -c.extraMetadata.main=test/mac-audio/main.js \
+            -c.files=test/mac-audio/main.js -c.files=preload.js -c.files='lib/**/*' -c.files=package.json \
+            -c.mac.identity=- -c.mac.hardenedRuntime=false -c.mac.notarize=false
+          /usr/libexec/PlistBuddy -c 'Print :NSAudioCaptureUsageDescription' dist/mac-arm64/Capito.app/Contents/Info.plist
+
+      - name: Give the runner a sound card
+        run: |
+          brew install --quiet switchaudio-osx
+          brew install --quiet --cask blackhole-2ch
+          sudo killall coreaudiod || true
+          sleep 3
+          SwitchAudioSource -a
+          SwitchAudioSource -t output -s 'BlackHole 2ch'
+          python3 - <<'PY'
+          import math, struct, wave
+          w = wave.open('/tmp/tone.wav', 'wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
+          w.writeframes(b''.join(struct.pack('<h', int(12000 * math.sin(2 * math.pi * 1000 * i / 48000))) for i in range(48000 * 40)))
+          PY
+
+      - name: Listen, refused and then granted
+        run: |
+          run() { # $1: 0 refused, 2 granted
+            for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
+              sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags) VALUES ('kTCCServiceAudioCapture', 'com.trycapito.desktop', 0, $1, 3, 1, 'UNUSED', 0);" || true
+            done
+            sudo killall tccd 2>/dev/null || true
+            rm -f /tmp/capito-audio-result.json
+            afplay /tmp/tone.wav & player=$!
+            sleep 1
+            open -n dist/mac-arm64/Capito.app
+            for _ in $(seq 60); do [ -f /tmp/capito-audio-result.json ] && break; sleep 1; done
+            kill $player 2>/dev/null || true
+            cat /tmp/capito-audio-result.json
+            cp /tmp/capito-audio-result.json "/tmp/result-$1.json"
+          }
+          echo '--- refused'; run 0
+          echo '--- granted'; run 2
+          python3 - <<'PY'
+          import json
+          ok, no = json.load(open('/tmp/result-2.json')), json.load(open('/tmp/result-0.json'))
+          assert ok.get('bridge') and ok.get('stateAtStart') == ['live'], ok
+          assert ok['loudReads'] > 30 and abs(ok['peakHz'] - 1000) < 20, ok
+          assert no.get('error') or no.get('loudReads') == 0, no
+          PY

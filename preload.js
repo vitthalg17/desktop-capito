@@ -39,9 +39,10 @@ contextBridge.exposeInMainWorld('capitoDesktop', {
   setActivity: (activity) => ipcRenderer.send('capito:activity', activity),
   /**
    * The shell captures the computer's own audio when the page asks for a
-   * screen share: no picker, and it hears other apps. Windows only.
+   * screen share: no picker, and it hears other apps. Windows, and macOS
+   * 14.2 or later; lib/systemAudio.js decides, and passes the answer in.
    */
-  systemAudio: process.platform === 'win32',
+  systemAudio: process.argv.includes('--capito-system-audio'),
   /** Lend the page a user gesture, for a class that starts unattended. */
   activate: () => ipcRenderer.invoke('capito:activate'),
   /**

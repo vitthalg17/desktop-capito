@@ -17,7 +17,7 @@ const {
 const { APP_URL, isInAppUrl, isAppOrigin } = require('./lib/urls');
 const { keepAwakeUntil, releaseKeepAwake } = require('./lib/power');
 const { showNotification } = require('./lib/notifications');
-const { applySystemAudio } = require('./lib/systemAudio');
+const { applySystemAudio, SYSTEM_AUDIO_SUPPORTED, SYSTEM_AUDIO_ARG } = require('./lib/systemAudio');
 const { restoreWindowState, trackWindowState } = require('./lib/window-state');
 const { buildMenu } = require('./lib/menu');
 const { createTray } = require('./lib/tray');
@@ -211,6 +211,7 @@ function createWindow() {
       // Web Audio, and a scheduled class starts with nobody clicking; an
       // AudioContext that waits for a gesture would record silence.
       autoplayPolicy: 'no-user-gesture-required',
+      additionalArguments: SYSTEM_AUDIO_SUPPORTED ? [SYSTEM_AUDIO_ARG] : [],
     },
   });
 

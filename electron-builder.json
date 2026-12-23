@@ -60,7 +60,8 @@
     "entitlements": "build/entitlements.mac.plist",
     "entitlementsInherit": "build/entitlements.mac.plist",
     "extendInfo": {
-      "NSMicrophoneUsageDescription": "Capito needs your microphone to record lectures and meetings."
+      "NSMicrophoneUsageDescription": "Capito needs your microphone to record lectures and meetings.",
+      "NSAudioCaptureUsageDescription": "Capito records your computer's sound so it can write notes from online classes. It never records your screen."
     }
   },
   "linux": {
