@@ -61,24 +61,34 @@ jobs:
               sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags) VALUES ('$1', 'com.trycapito.desktop', 0, $2, 3, 1, 'UNUSED', 0);" || true
             done
           }
-          run() { # $1: 0 refused, 2 granted; $2: mode
-            grant kTCCServiceAudioCapture "$1"
+          forget() { # a Mac that has never been asked
+            for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
+              sudo sqlite3 "$db" "DELETE FROM access WHERE client = 'com.trycapito.desktop';" || true
+            done
+          }
+          run() { # $1: fresh, 0 refused, 2 granted; $2: mode
+            if [ "$1" = fresh ]; then forget; else grant kTCCServiceAudioCapture "$1"; fi
             grant kTCCServiceScreenCapture "$([ "${2#screen}" != "$2" ] && echo 2 || echo 0)"
             sudo killall tccd 2>/dev/null || true
             rm -f /tmp/capito-audio-result.json
             afplay /tmp/tone.wav & player=$!
             sleep 1
-            open -n --env CAPITO_TEST_MODE="$2" dist/mac-arm64/Capito.app
+            open -n --env CAPITO_TEST_MODE="$2" --stderr "/tmp/err-$1-$2.log" dist/mac-arm64/Capito.app \
+              --args --enable-logging=stderr --vmodule='*catap*=2,*audio_input*=1,*loopback*=2'
+            sleep 5; screencapture -x "/tmp/shot-$1-$2.png" || true
             for _ in $(seq 60); do [ -f /tmp/capito-audio-result.json ] && break; sleep 1; done
             kill $player 2>/dev/null || true
             cat /tmp/capito-audio-result.json
             cp /tmp/capito-audio-result.json "/tmp/result-$1-$2.json"
+            echo; grep -iE 'catap|tap |loopback|permission' "/tmp/err-$1-$2.log" | cut -c1-240 | head -15 || true
           }
           echo '--- control: is the tone really reaching the sound card?'
           afplay /tmp/tone.wav & player=$!
           sleep 1
           ffmpeg -hide_banner -loglevel info -f avfoundation -i ':BlackHole 2ch' -t 3 -af volumedetect -f null - 2>&1 | grep -E 'volume|rror' || true
           kill $player || true
+          echo '--- fresh'; run fresh app
+          sudo sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "SELECT service, client, auth_value FROM access WHERE client LIKE '%capito%';" || true
           echo '--- refused'; run 0 app
           for mode in app keep screen screen-keep; do echo "--- granted, $mode"; run 2 $mode; done
           log show --last 6m --predicate 'process == "coreaudiod" OR process == "tccd"' 2>/dev/null | grep -iE 'capito|tap' | tail -25 || true
@@ -89,3 +99,12 @@ jobs:
           assert ok['loudReads'] > 30 and abs(ok['peakHz'] - 1000) < 20, ok
           assert no.get('error') or no.get('loudReads') == 0, no
           PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.os }}
+          path: |
+            /tmp/shot-*.png
+            /tmp/err-*.log
+            /tmp/result-*.json
