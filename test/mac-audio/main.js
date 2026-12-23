@@ -13,12 +13,17 @@ process.env.CAPITO_URL = 'http://localhost:8123';
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
-const { app, BrowserWindow, session, systemPreferences } = require('electron');
+const { app, BrowserWindow, desktopCapturer, session, systemPreferences } = require('electron');
 const { applySystemAudio, SYSTEM_AUDIO_SUPPORTED, SYSTEM_AUDIO_ARG } = require('../../lib/systemAudio');
+
+/** 'app' is what ships; the rest are controls for telling the code from the runner. */
+const MODE = process.env.CAPITO_TEST_MODE || 'app';
+const KEEP_VIDEO = MODE.endsWith('keep');
 
 const OUT = '/tmp/capito-audio-result.json';
 const finish = (result) => {
   fs.writeFileSync(OUT, JSON.stringify({
+    mode: MODE,
     macos: process.getSystemVersion(),
     supported: SYSTEM_AUDIO_SUPPORTED,
     screenPermission: systemPreferences.getMediaAccessStatus('screen'),
@@ -36,9 +41,10 @@ const capture = `(async () => {
       audio: { suppressLocalAudioPlayback: false, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       systemAudio: 'include', selfBrowserSurface: 'exclude', surfaceSwitching: 'include', preferCurrentTab: false,
     });
-    display.getVideoTracks().forEach((t) => t.stop());
+    if (!${KEEP_VIDEO}) display.getVideoTracks().forEach((t) => t.stop());
     const tracks = display.getAudioTracks();
     const stateAtStart = tracks.map((t) => t.readyState);
+    const track = tracks.map((t) => ({ label: t.label, muted: t.muted, settings: t.getSettings() }));
     const ctx = new AudioContext();
     await ctx.resume();
     const analyser = ctx.createAnalyser();
@@ -58,7 +64,7 @@ const capture = `(async () => {
         peakHz = Math.round(freq.indexOf(Math.max(...freq)) * ctx.sampleRate / analyser.fftSize);
       }
     }
-    return { bridge, stateAtStart, stateAtEnd: tracks.map((t) => t.readyState), peakRms, peakHz, loudReads };
+    return { bridge, track, stateAtStart, stateAtEnd: tracks.map((t) => t.readyState), peakRms, peakHz, loudReads };
   } catch (e) {
     return { bridge, error: e.name + ': ' + e.message };
   }
@@ -70,6 +76,12 @@ app.whenReady().then(async () => {
     r.end('<!doctype html><title>capito audio test</title>');
   }).listen(8123);
   applySystemAudio(session.defaultSession);
+  if (MODE.startsWith('screen')) {
+    session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+      const [video] = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+      callback(video ? { video, audio: 'loopback' } : {});
+    });
+  }
   const win = new BrowserWindow({
     webPreferences: {
       preload: path.join(__dirname, '..', '..', 'preload.js'),
